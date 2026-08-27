@@ -1,0 +1,233 @@
+# -*- coding: utf-8 -*-
+"""Everything about this pack that can be checked without a GPU.
+
+    python tests/test_offline.py
+
+No pytest, no torch, no ComfyUI: it exercises the tables, the snapping, the
+graph walk and the guards, which is where the bugs that reach a user actually
+live. The sampling call is not covered here — that needs the model, and a real
+render is the only honest test of it.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from simpleshot import _core                      # noqa: E402
+from simpleshot.h3_first_last import (            # noqa: E402
+    NODE_CLASS_MAPPINGS, SimpleShotH3FirstLast)
+
+PASS = []
+FAIL = []
+
+
+def check(name, condition, detail=""):
+    (PASS if condition else FAIL).append(name)
+    print("%-4s %s%s" % ("ok" if condition else "FAIL", name,
+                         "" if condition or not detail else "  <- " + detail))
+
+
+def raises(fn, needle):
+    try:
+        fn()
+    except Exception as exc:
+        return needle in str(exc)
+    return False
+
+
+class FakeImage:
+    """Only `.shape` is read, so only `.shape` is provided."""
+    def __init__(self, w, h):
+        self.shape = (1, h, w, 3)
+
+
+# ── the tables must already be legal, so core never has to correct them ──────
+for label, frames in _core.DURATIONS.items():
+    check("duration on the 17k+5 grid: %s" % label, frames % 17 == 5,
+          "%d %% 17 == %d" % (frames, frames % 17))
+    check("duration snaps to itself: %s" % label,
+          _core.align_frame_count(frames) == frames)
+
+# The canvas rules are the ones core does NOT enforce on this path, so every
+# entry has to be legal on its own. An off-multiple entry here would reach the
+# user as a tensor-shape crash from deep inside the sampler.
+for label, (w, h) in _core.RESOLUTIONS.items():
+    ok, why = _core.canvas_is_legal(w, h)
+    check("canvas is legal without core's help: %s" % label, ok, why)
+    check("canvas is a multiple of 32: %s" % label, w % 32 == 0 and h % 32 == 0)
+    check("canvas within the area the model works in: %s" % label,
+          w * h <= _core.MAX_PIXELS, "%.2f MP" % (w * h / 1e6))
+
+check("defaults are in their menus",
+      _core.DURATION_DEFAULT in _core.DURATIONS
+      and _core.RESOLUTION_DEFAULT in _core.RESOLUTIONS)
+
+# ── snapping reports itself ──────────────────────────────────────────────────
+frames, w, h, notes = _core.resolve_shape("5 s (124 frames)", "portrait 768 x 1344")
+check("resolve_shape returns the asked values", (frames, w, h) == (124, 768, 1344),
+      str((frames, w, h)))
+check("resolve_shape reports no adjustment for a legal pair", notes == [], str(notes))
+check("align_frame_count snaps up", _core.align_frame_count(100) == 107,
+      str(_core.align_frame_count(100)))
+check("align_frame_count floors at 5", _core.align_frame_count(1) == 5)
+check("an odd canvas is called illegal, not corrected",
+      _core.canvas_is_legal(700, 1280)[0] is False)
+check("an oversized canvas is called illegal",
+      _core.canvas_is_legal(1344, 1344)[0] is False)
+check("the illegal-canvas reason says what is wrong",
+      "multiple of 32" in _core.canvas_is_legal(700, 1280)[1])
+
+# ── a linked value bypasses the menu, so it is checked in code ───────────────
+check("unknown duration is refused by name",
+      raises(lambda: _core.resolve_shape("7 s", "portrait 768 x 1344"),
+             "duration='7 s'"))
+check("unknown resolution is refused by name",
+      raises(lambda: _core.resolve_shape("5 s (124 frames)", "4k"), "resolution='4k'"))
+check("refusals carry the pack name",
+      raises(lambda: _core.resolve_shape("7 s", "portrait 768 x 1344"), "[SimpleShot]"))
+
+# ── walking back to the loader through the shapes a real graph takes ─────────
+DIRECT = {
+    "nodes": [
+        {"id": 1, "type": "UNETLoader",
+         "widgets_values": ["minimax_h3_fl2va_pruned_fp8_scaled.safetensors", "default"]},
+        {"id": 2, "type": "SimpleShotH3FirstLast",
+         "inputs": [{"name": "model", "link": 10}]},
+    ],
+    "links": [[10, 1, 0, 2, 0, "MODEL"]],
+}
+check("walk back: direct link",
+      _core._walk_back(DIRECT, 2, "model")
+      == ("UNETLoader", "minimax_h3_fl2va_pruned_fp8_scaled.safetensors"))
+
+REROUTED = {
+    "nodes": [
+        {"id": 1, "type": "UNETLoader", "widgets_values": ["h3_fl2va.safetensors"]},
+        {"id": 5, "type": "Reroute", "inputs": [{"name": "", "link": 10}]},
+        {"id": 2, "type": "SimpleShotH3FirstLast", "inputs": [{"name": "model", "link": 11}]},
+    ],
+    "links": [[10, 1, 0, 5, 0, "MODEL"], [11, 5, 0, 2, 0, "MODEL"]],
+}
+check("walk back: through a reroute, whose input has no name",
+      _core._walk_back(REROUTED, 2, "model") == ("UNETLoader", "h3_fl2va.safetensors"),
+      str(_core._walk_back(REROUTED, 2, "model")))
+check("walk back: two reroutes in a row",
+      _core._walk_back({
+          "nodes": [{"id": 1, "type": "UNETLoader", "widgets_values": ["h3_fl2va.safetensors"]},
+                    {"id": 5, "type": "Reroute", "inputs": [{"name": "", "link": 10}]},
+                    {"id": 6, "type": "Reroute", "inputs": [{"name": "", "link": 11}]},
+                    {"id": 2, "type": "X", "inputs": [{"name": "model", "link": 12}]}],
+          "links": [[10, 1, 0, 5, 0, "MODEL"], [11, 5, 0, 6, 0, "MODEL"],
+                    [12, 6, 0, 2, 0, "MODEL"]]}, 2, "model")
+      == ("UNETLoader", "h3_fl2va.safetensors"))
+check("walk back: a cycle of reroutes cannot hang the guard",
+      _core._walk_back({
+          "nodes": [{"id": 5, "type": "Reroute", "inputs": [{"name": "", "link": 11}]},
+                    {"id": 6, "type": "Reroute", "inputs": [{"name": "", "link": 10}]},
+                    {"id": 2, "type": "X", "inputs": [{"name": "model", "link": 12}]}],
+          "links": [[10, 5, 0, 6, 0, "MODEL"], [11, 6, 0, 5, 0, "MODEL"],
+                    [12, 6, 0, 2, 0, "MODEL"]]}, 2, "model") == (None, None))
+
+BYPASSED = {
+    "nodes": [
+        {"id": 1, "type": "UNETLoader", "widgets_values": ["h3_ref2va.safetensors"]},
+        {"id": 5, "type": "LoraLoaderModelOnly", "mode": 4,
+         "inputs": [{"name": "model", "link": 10}], "widgets_values": ["x.safetensors", 1.0]},
+        {"id": 2, "type": "SimpleShotH3FirstLast", "inputs": [{"name": "model", "link": 11}]},
+    ],
+    "links": [[10, 1, 0, 5, 0, "MODEL"], [11, 5, 0, 2, 0, "MODEL"]],
+}
+check("walk back: past a bypassed node to the real loader",
+      _core._walk_back(BYPASSED, 2, "model") == ("UNETLoader", "h3_ref2va.safetensors"),
+      str(_core._walk_back(BYPASSED, 2, "model")))
+
+check("walk back: nothing connected", _core._walk_back(DIRECT, 2, "clip") == (None, None))
+check("walk back: unknown node id", _core._walk_back(DIRECT, 99, "model") == (None, None))
+check("walk back: empty workflow", _core._walk_back({}, 2, "model") == (None, None))
+check("walk back: malformed links survive",
+      _core._walk_back({"nodes": [{"id": 2, "inputs": [{"name": "model", "link": 1}]}],
+                        "links": [None, [1], "junk"]}, 2, "model") == (None, None))
+
+
+# ── the family guard: hard when it knows, soft when it does not ──────────────
+class FakeModel:
+    def __init__(self, name=None):
+        if name is not None:
+            self.model = type("M", (), {"h3_checkpoint_name": name})()
+
+
+check("guard: fl2va checkpoint passes and is named",
+      "fl2va" in _core.checkpoint_note(FakeModel("MiniMax-H3-fl2va-Q8_0.gguf"), None, None))
+check("guard: ref2va checkpoint is refused with an instruction",
+      raises(lambda: _core.checkpoint_note(FakeModel("MiniMax-H3-ref2va-curve.gguf"), None, None),
+             "wrong checkpoint"))
+check("guard: the refusal names the file",
+      raises(lambda: _core.checkpoint_note(FakeModel("MiniMax-H3-ref2va-curve.gguf"), None, None),
+             "MiniMax-H3-ref2va-curve.gguf"))
+check("guard: an unprovable name warns instead of refusing",
+      "unproven" in _core.checkpoint_note(FakeModel("my_model.safetensors"), None, None))
+check("guard: no name at all admits it did not check",
+      "UNCHECKED" in _core.checkpoint_note(FakeModel(), None, None))
+check("guard: reads the name out of the workflow when the object has none",
+      "fl2va" in _core.checkpoint_note(FakeModel(), {"workflow": DIRECT}, 2))
+check("guard: refuses a ref2va file found in the workflow",
+      raises(lambda: _core.checkpoint_note(FakeModel(), {"workflow": BYPASSED}, 2),
+             "wrong checkpoint"))
+check("guard: a broken extra_pnginfo never crashes the run",
+      "UNCHECKED" in _core.checkpoint_note(FakeModel(), {"workflow": "not a graph"}, 2))
+
+# ── what happens to the images, said before the render ──────────────────────
+matched = _core.image_notes(FakeImage(736, 1280), None, 736, 1280)
+check("images: a matching first frame is confirmed",
+      any("matches the canvas" in n for n in matched), str(matched))
+stretched = _core.image_notes(FakeImage(1280, 736), None, 736, 1280)
+check("images: a mismatched first frame says stretched, and says it shows",
+      any("stretched" in n and "ASPECT DIFFERS" in n for n in stretched), str(stretched))
+cropped = _core.image_notes(None, FakeImage(1280, 736), 736, 1280)
+check("images: a mismatched last frame says cropped",
+      any("centre-cropped" in n for n in cropped), str(cropped))
+both = _core.image_notes(FakeImage(736, 1280), FakeImage(512, 512), 736, 1280)
+check("images: two different sizes are called out",
+      any("different sizes" in n for n in both), str(both))
+none = _core.image_notes(None, None, 736, 1280)
+check("images: nothing supplied is legal and says so",
+      any("text-to-video" in n for n in none), str(none))
+check("images: a same-aspect resize does not shout",
+      not any("ASPECT DIFFERS" in n
+              for n in _core.image_notes(FakeImage(368, 640), None, 736, 1280)))
+
+# ── the positional contract: widget order may only ever grow ────────────────
+spec = SimpleShotH3FirstLast.INPUT_TYPES()
+WIDGETS_AS_PUBLISHED = ["prompt", "duration", "resolution", "steps", "seed"]
+LINKS_AS_PUBLISHED = ["model", "clip", "vae", "audio_vae"]
+required = list(spec["required"])
+widgets = [k for k in required if k not in LINKS_AS_PUBLISHED]
+check("widget order is unchanged (widgets_values is POSITIONAL)",
+      widgets[:len(WIDGETS_AS_PUBLISHED)] == WIDGETS_AS_PUBLISHED, str(widgets))
+check("link inputs are unchanged and first",
+      required[:len(LINKS_AS_PUBLISHED)] == LINKS_AS_PUBLISHED, str(required))
+check("both frames stayed optional", set(spec["optional"]) == {"first_frame", "last_frame"})
+check("the graph's hidden inputs are declared",
+      spec["hidden"] == {"unique_id": "UNIQUE_ID", "extra_pnginfo": "EXTRA_PNGINFO"})
+check("seed re-rolls per run", spec["required"]["seed"][1]["control_after_generate"] is True)
+check("every input carries a tooltip",
+      all("tooltip" in v[1] for group in ("required", "optional")
+          for v in spec[group].values()), "a tooltip is the only manual most users read")
+
+# ── registration ────────────────────────────────────────────────────────────
+check("one node registered, under its published id",
+      list(NODE_CLASS_MAPPINGS) == ["SimpleShotH3FirstLast"])
+check("outputs are labelled and documented",
+      len(SimpleShotH3FirstLast.RETURN_TYPES)
+      == len(SimpleShotH3FirstLast.RETURN_NAMES)
+      == len(SimpleShotH3FirstLast.OUTPUT_TOOLTIPS) == 3)
+check("no second custom pack is imported",
+      not any("custom_nodes" in line
+              for line in open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                            "..", "simpleshot", "_core.py"))))
+
+print("\n%d passed, %d failed" % (len(PASS), len(FAIL)))
+if FAIL:
+    for name in FAIL:
+        print("  FAILED: " + name)
+sys.exit(1 if FAIL else 0)
