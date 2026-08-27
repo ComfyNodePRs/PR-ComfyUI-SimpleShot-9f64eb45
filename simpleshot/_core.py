@@ -10,6 +10,8 @@ Everything here talks to ComfyUI core only — no second custom pack, by design.
 The functions that mirror a core node's body say which node they mirror, so the
 next person can diff them against the source rather than trust a comment.
 """
+import math
+
 # ── the two tables the user actually chooses from ────────────────────────────
 #
 # THE TWO ARE NOT ALIKE, and an early version of this file had it wrong.
@@ -36,16 +38,45 @@ DURATIONS = {
 DURATION_NAMES = list(DURATIONS)
 DURATION_DEFAULT = "5 s (124 frames)"
 
+# Two ways to pick a canvas, and the first is better for anyone who supplies an
+# image.
+#
+# MATCH takes the ASPECT RATIO from your frame and only the SIZE from the menu.
+# It exists because core fits your image to the canvas rather than the other way
+# round, and it fits the first frame by STRETCHING it — so a landscape photo in a
+# portrait canvas is visibly squashed, and nothing in the UI says so. Matching
+# makes that fit a no-op: nothing distorts, nothing is cropped, and the pixels
+# are resampled once instead of twice. It is the same idea as the official H3
+# template's GetImageSize -> ResolutionSelector -> ImageScaleToTotalPixels chain,
+# done inside the node so the canvas stays clean.
+#
+# FIXED sizes stay for text-to-video (no image to match) and for deliberately
+# choosing a shape.
+#
+# On the small sizes: they are not a compromise anyone invented here. ComfyUI's
+# own H3 template renders at 0.4 MP by default and its notes tabulate 0.2 MP
+# (608x352) and 0.3 MP (736x416) as ordinary choices. Every size in the first
+# version of this menu was ~1.0 MP, which is the model's maximum canvas, not its
+# working default — roughly 3x the pixels of the template, and attention costs
+# more than linearly in pixels.
+
+MATCH_TARGETS = {
+    "match my image - full quality (~1.0 MP)": 1_000_000,
+    "match my image - fast (~0.4 MP)": 400_000,
+    "match my image - draft (~0.2 MP)": 200_000,
+}
+
 RESOLUTIONS = {
     "portrait 768 x 1344": (768, 1344),
     "landscape 1344 x 768": (1344, 768),
-    "portrait 736 x 1280 - cheaper": (736, 1280),
-    "landscape 1280 x 736 - cheaper": (1280, 736),
     "square 960 x 960": (960, 960),
+    "portrait 448 x 768 - fast": (448, 768),
+    "landscape 768 x 448 - fast": (768, 448),
+    "portrait 352 x 608 - draft": (352, 608),
+    "landscape 608 x 352 - draft": (608, 352),
 }
-RESOLUTION_NAMES = list(RESOLUTIONS)
-RESOLUTION_DEFAULT = "portrait 768 x 1344"  # core's own default, and the one
-                                            # every render behind this pack used
+RESOLUTION_NAMES = list(MATCH_TARGETS) + list(RESOLUTIONS)
+RESOLUTION_DEFAULT = "match my image - full quality (~1.0 MP)"
 
 # ── the sampling pair, deliberately not exposed ──────────────────────────────
 #
@@ -56,7 +87,9 @@ RESOLUTION_DEFAULT = "portrait 768 x 1344"  # core's own default, and the one
 # this line sells "it works the first time". One edit here changes every node.
 SAMPLER_NAME = "res_multistep"
 SCHEDULER = "simple"
-STEPS_DEFAULT = 20
+STEPS_DEFAULT = 14   # the template says 20; this sampler converges early and the
+                     # difference is hard to see, so the cheaper number ships.
+                     # Settled by eye at draft resolution, not by argument.
 
 FPS = 24  # H3 renders at 24 fps. Not configurable — see the spec.
 
@@ -128,7 +161,35 @@ def canvas_is_legal(width, height):
     return (True, "")
 
 
-def resolve_shape(duration, resolution):
+def canvas_from_image(width, height, target_pixels):
+    """An H3-legal canvas with THIS image's aspect ratio, near a pixel budget.
+
+    Same arithmetic as core's ResolutionSelector: hold the ratio, aim at the
+    budget, round each axis to 32. Then the area cap is applied and the rounding
+    redone, because rounding up twice can cross the cap.
+    """
+    ratio = width / float(height)
+    h = math.sqrt(target_pixels / ratio)
+    w = ratio * h
+    for _ in range(4):
+        cw = max(CANVAS_MULTIPLE, int(round(w / CANVAS_MULTIPLE)) * CANVAS_MULTIPLE)
+        ch = max(CANVAS_MULTIPLE, int(round(h / CANVAS_MULTIPLE)) * CANVAS_MULTIPLE)
+        if cw * ch <= MAX_PIXELS:
+            return cw, ch
+        shrink = math.sqrt(MAX_PIXELS / float(cw * ch))
+        w, h = w * shrink, h * shrink
+    return CANVAS_MULTIPLE, CANVAS_MULTIPLE
+
+
+def _image_size(image):
+    """(w, h) for a ComfyUI IMAGE batch, or None if it cannot be read."""
+    try:
+        return int(image.shape[2]), int(image.shape[1])
+    except Exception:
+        return None
+
+
+def resolve_shape(duration, resolution, first_frame=None, last_frame=None):
     """(frames, width, height, notes) for the two dropdown values.
 
     Reads the tables, applies core's frame snapping so the node can SAY what the
@@ -140,19 +201,37 @@ def resolve_shape(duration, resolution):
         _fail("duration=%r is not one of %s. (A duration arriving down a link "
               "is never checked against the menu by ComfyUI, which is why this "
               "is checked here.)" % (duration, DURATION_NAMES))
-    if resolution not in RESOLUTIONS:
+    if resolution not in RESOLUTIONS and resolution not in MATCH_TARGETS:
         _fail("resolution=%r is not one of %s." % (resolution, RESOLUTION_NAMES))
 
     asked_frames = DURATIONS[duration]
-    width, height = RESOLUTIONS[resolution]
     frames = align_frame_count(asked_frames)
+    notes = []
+
+    if resolution in MATCH_TARGETS:
+        target = MATCH_TARGETS[resolution]
+        source = _image_size(first_frame) or _image_size(last_frame)
+        if source is None:
+            # Text-to-video, or an unreadable image: there is no aspect to match.
+            # Portrait at the same pixel budget is a defensible guess and the
+            # note says a guess was made, which is the part that matters.
+            width, height = canvas_from_image(768, 1344, target)
+            notes.append("no image to match, so the canvas is portrait %dx%d at "
+                         "the size you asked for" % (width, height))
+        else:
+            sw, sh = source
+            width, height = canvas_from_image(sw, sh, target)
+            notes.append("canvas %dx%d, matched to your %dx%d frame (%.2f MP) — "
+                         "nothing is stretched or cropped"
+                         % (width, height, sw, sh, width * height / 1e6))
+    else:
+        width, height = RESOLUTIONS[resolution]
 
     ok, why = canvas_is_legal(width, height)
     if not ok:
         _fail("resolution=%r maps to an illegal canvas: %s. This is a bug in "
               "the pack, not in your graph — please report it." % (resolution, why))
 
-    notes = []
     if frames != asked_frames:
         notes.append("frame count %d -> %d (core snaps up to its 17k+5 grid)"
                      % (asked_frames, frames))

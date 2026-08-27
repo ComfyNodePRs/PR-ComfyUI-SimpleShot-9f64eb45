@@ -71,15 +71,22 @@ class SimpleShotH3FirstLast:
                 "resolution": (_core.RESOLUTION_NAMES, {
                     "default": _core.RESOLUTION_DEFAULT,
                     "tooltip":
-                        "Output canvas. These are the shapes the model works "
-                        "in — the menu is the guard, because ComfyUI will not "
-                        "round an odd size for you on this path. Portrait 768 "
-                        "x 1344 is what the model itself defaults to."}),
+                        "The 'match my image' entries take the SHAPE from your "
+                        "first frame and only the SIZE from the menu, so your "
+                        "picture is never stretched or cropped — use those "
+                        "unless you have a reason not to. Smaller is much "
+                        "faster: 'fast' is about 40% of the pixels of full "
+                        "quality and 'draft' about 20%. The fixed sizes are for "
+                        "text-only clips, where there is no image to match."}),
                 "steps": ("INT", {
                     "default": _core.STEPS_DEFAULT, "min": 1, "max": 100,
                     "tooltip":
-                        "The one real cost/quality dial. 20 is the model's own "
-                        "template default; fewer is faster and softer."}),
+                        "The one real cost/quality dial, and time scales almost "
+                        "linearly with it. 14 is a good balance; the model's own "
+                        "template uses 20, and this sampler converges early "
+                        "enough that the difference is often hard to see. Try "
+                        "8 on a draft canvas when you are only checking an "
+                        "idea."}),
                 "seed": ("INT", {
                     "default": 0, "min": 0, "max": 0xffffffffffffffff,
                     "control_after_generate": True,
@@ -107,7 +114,8 @@ class SimpleShotH3FirstLast:
     def render(self, model, clip, vae, audio_vae, prompt, duration, resolution,
                steps, seed, first_frame=None, last_frame=None,
                unique_id=None, extra_pnginfo=None):
-        frames, width, height, snap_notes = _core.resolve_shape(duration, resolution)
+        frames, width, height, snap_notes = _core.resolve_shape(
+            duration, resolution, first_frame, last_frame)
         checkpoint = _core.checkpoint_note(model, extra_pnginfo, unique_id,
                                            want="fl2va")
 

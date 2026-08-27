@@ -60,7 +60,58 @@ for label, (w, h) in _core.RESOLUTIONS.items():
 
 check("defaults are in their menus",
       _core.DURATION_DEFAULT in _core.DURATIONS
-      and _core.RESOLUTION_DEFAULT in _core.RESOLUTIONS)
+      and _core.RESOLUTION_DEFAULT in _core.RESOLUTION_NAMES)
+check("the menu offers both ways of choosing a canvas",
+      set(_core.RESOLUTION_NAMES) == set(_core.MATCH_TARGETS) | set(_core.RESOLUTIONS))
+check("matching is the default, since it is the one that cannot distort",
+      _core.RESOLUTION_DEFAULT in _core.MATCH_TARGETS)
+check("the menu has a cheap end (a full-quality-only menu was the first mistake)",
+      min(w * h for w, h in _core.RESOLUTIONS.values()) < 250_000,
+      "smallest fixed size is %.2f MP"
+      % (min(w * h for w, h in _core.RESOLUTIONS.values()) / 1e6))
+
+# ── matching: the aspect comes from the frame, the size from the menu ────────
+# The reference numbers are the official H3 template's own table: 0.2 MP 16:9 ->
+# 608x352 and 0.4 MP -> ~864x480. Landing on them is the check that this is the
+# same arithmetic and not an invention.
+for label, (sw, sh) in (("16:9", (960, 544)), ("9:16 phone", (1080, 1920)),
+                        ("square", (1024, 1024)), ("extreme wide", (2560, 640)),
+                        ("tall strip", (640, 2560))):
+    for option, budget in _core.MATCH_TARGETS.items():
+        _f, w, h, notes = _core.resolve_shape(
+            "5 s (124 frames)", option, FakeImage(sw, sh), None)
+        ok, why = _core.canvas_is_legal(w, h)
+        check("matched canvas is legal: %s / %s" % (label, option.split("-")[1].strip()),
+              ok, why)
+        src_ratio, out_ratio = sw / sh, w / h
+        # 32-pixel rounding is coarse at draft sizes, so the tolerance scales.
+        tol = 0.12 if budget <= 250_000 else 0.06
+        check("matched canvas keeps the aspect: %s / %.1f MP"
+              % (label, budget / 1e6),
+              abs(src_ratio - out_ratio) / src_ratio < tol
+              or w * h >= _core.MAX_PIXELS * 0.95,
+              "%dx%d (%.3f) from %dx%d (%.3f)" % (w, h, out_ratio, sw, sh, src_ratio))
+        check("matched canvas says what it did: %s / %.1f MP" % (label, budget / 1e6),
+              any("matched to your" in n for n in notes), str(notes))
+
+_f, w, h, notes = _core.resolve_shape(
+    "5 s (124 frames)", "match my image - draft (~0.2 MP)", FakeImage(960, 544), None)
+check("0.2 MP 16:9 lands on the template's own 608x352", (w, h) == (608, 352),
+      "%dx%d" % (w, h))
+check("a matched canvas never exceeds the model's area",
+      _core.canvas_from_image(4000, 500, 1_000_000)[0]
+      * _core.canvas_from_image(4000, 500, 1_000_000)[1] <= _core.MAX_PIXELS,
+      str(_core.canvas_from_image(4000, 500, 1_000_000)))
+check("matching falls back and SAYS SO when there is no image",
+      any("no image to match" in n for n in _core.resolve_shape(
+          "5 s (124 frames)", "match my image - fast (~0.4 MP)", None, None)[3]))
+check("matching reads the last frame when only that is given",
+      any("matched to your" in n for n in _core.resolve_shape(
+          "5 s (124 frames)", "match my image - fast (~0.4 MP)",
+          None, FakeImage(960, 544))[3]))
+check("smaller budgets really are smaller",
+      _core.canvas_from_image(960, 544, 200_000)[0]
+      < _core.canvas_from_image(960, 544, 1_000_000)[0])
 
 # ── snapping reports itself ──────────────────────────────────────────────────
 frames, w, h, notes = _core.resolve_shape("5 s (124 frames)", "portrait 768 x 1344")
