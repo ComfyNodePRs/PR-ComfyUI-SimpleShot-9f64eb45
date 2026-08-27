@@ -102,6 +102,18 @@ check("a matched canvas never exceeds the model's area",
       _core.canvas_from_image(4000, 500, 1_000_000)[0]
       * _core.canvas_from_image(4000, 500, 1_000_000)[1] <= _core.MAX_PIXELS,
       str(_core.canvas_from_image(4000, 500, 1_000_000)))
+check("every match option has a text-to-video fallback",
+      set(_core.MATCH_FALLBACKS) == set(_core.MATCH_TARGETS))
+for option, (fw, fh) in _core.MATCH_FALLBACKS.items():
+    ok, why = _core.canvas_is_legal(fw, fh)
+    check("text-to-video fallback is legal: %s" % option.split("-")[1].strip(), ok, why)
+    check("text-to-video fallback is portrait: %s" % option.split("-")[1].strip(),
+          fh > fw, "%dx%d" % (fw, fh))
+check("full-quality text-to-video uses the model's own canvas",
+      _core.MATCH_FALLBACKS["match my image - full quality (~1.0 MP)"] == (768, 1344))
+check("the fallback is used, not the ratio arithmetic",
+      _core.resolve_shape("5 s (124 frames)",
+                          "match my image - full quality (~1.0 MP)")[1:3] == (768, 1344))
 check("matching falls back and SAYS SO when there is no image",
       any("no image to match" in n for n in _core.resolve_shape(
           "5 s (124 frames)", "match my image - fast (~0.4 MP)", None, None)[3]))

@@ -66,6 +66,16 @@ MATCH_TARGETS = {
     "match my image - draft (~0.2 MP)": 200_000,
 }
 
+# Text-to-video has no image to match, so each budget needs a canvas of its own.
+# These are NOT computed: the full-quality one is the model's own default portrait
+# (768x1344) rather than the 768x1312 the ratio arithmetic produces, because "the
+# size the model ships with" is a better answer than an artefact of rounding.
+MATCH_FALLBACKS = {
+    "match my image - full quality (~1.0 MP)": (768, 1344),
+    "match my image - fast (~0.4 MP)": (480, 832),
+    "match my image - draft (~0.2 MP)": (352, 608),
+}
+
 RESOLUTIONS = {
     "portrait 768 x 1344": (768, 1344),
     "landscape 1344 x 768": (1344, 768),
@@ -212,10 +222,9 @@ def resolve_shape(duration, resolution, first_frame=None, last_frame=None):
         target = MATCH_TARGETS[resolution]
         source = _image_size(first_frame) or _image_size(last_frame)
         if source is None:
-            # Text-to-video, or an unreadable image: there is no aspect to match.
-            # Portrait at the same pixel budget is a defensible guess and the
-            # note says a guess was made, which is the part that matters.
-            width, height = canvas_from_image(768, 1344, target)
+            # Text-to-video, or an unreadable image: there is no aspect to match,
+            # so fall back to a real portrait canvas and SAY a choice was made.
+            width, height = MATCH_FALLBACKS[resolution]
             notes.append("no image to match, so the canvas is portrait %dx%d at "
                          "the size you asked for" % (width, height))
         else:
