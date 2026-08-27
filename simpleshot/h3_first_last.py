@@ -122,7 +122,8 @@ class SimpleShotH3FirstLast:
         lines = ["%d frames at %d fps (%.2f s), canvas %dx%d, %d steps, seed %d"
                  % (frames, _core.FPS, frames / _core.FPS, width, height,
                     int(steps), int(seed)),
-                 checkpoint]
+                 checkpoint,
+                 _core.lora_note(extra_pnginfo, unique_id)]
         lines += snap_notes
         lines += _core.image_notes(first_frame, last_frame, width, height)
         if not str(prompt).strip():

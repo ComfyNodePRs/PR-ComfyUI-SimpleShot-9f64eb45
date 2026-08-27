@@ -227,6 +227,85 @@ check("guard: refuses a ref2va file found in the workflow",
 check("guard: a broken extra_pnginfo never crashes the run",
       "UNCHECKED" in _core.checkpoint_note(FakeModel(), {"workflow": "not a graph"}, 2))
 
+# ── the LoRA slots: read from the graph, since the MODEL cannot be asked ─────
+#
+# The chain matters for TWO answers, and getting it wrong broke the second one
+# during development: with a LoRA in the model path, a one-hop walk reported the
+# LORA's filename as the checkpoint and failed the family guard on a perfectly
+# good graph. Both are asserted here.
+
+def lora_graph(*slots):
+    """A UNETLoader, N LoRA slots chained, then our node. slots = (mode, name, s)."""
+    nodes = [{"id": 1, "type": "UNETLoader",
+              "widgets_values": ["minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                                 "default"]}]
+    links = []
+    prev, link_id = 1, 1
+    for index, (mode, name, strength) in enumerate(slots):
+        nid = 20 + index
+        nodes.append({"id": nid, "type": "LoraLoaderModelOnly", "mode": mode,
+                      "inputs": [{"name": "model", "link": link_id}],
+                      "widgets_values": [name, strength]})
+        links.append([link_id, prev, 0, nid, 0, "MODEL"])
+        prev, link_id = nid, link_id + 1
+    nodes.append({"id": 7, "type": "SimpleShotH3FirstLast",
+                  "inputs": [{"name": "model", "link": link_id}]})
+    links.append([link_id, prev, 0, 7, 0, "MODEL"])
+    return {"nodes": nodes, "links": links}
+
+
+BOTH_OFF = lora_graph((4, "put_your_lora_here.safetensors", 1.0),
+                      (4, "put_your_lora_here.safetensors", 1.0))
+ONE_ON = lora_graph((4, "put_your_lora_here.safetensors", 1.0),
+                    (0, "my_style.safetensors", 0.8))
+TWO_ON = lora_graph((0, "character_v2.safetensors", 1.0),
+                    (0, "my_style.safetensors", 0.55))
+
+check("lora: nothing said when the graph has no slots",
+      _core.lora_note({"workflow": DIRECT}, 2) is None)
+check("lora: all-off says so, and counts them",
+      _core.lora_note({"workflow": BOTH_OFF}, 7)
+      == "no LoRA in effect — 2 slots present, all switched off",
+      str(_core.lora_note({"workflow": BOTH_OFF}, 7)))
+check("lora: an active one is named with its strength",
+      "my_style.safetensors @ 0.8" in _core.lora_note({"workflow": ONE_ON}, 7))
+check("lora: the remaining off slot is mentioned",
+      "1 slot switched off" in _core.lora_note({"workflow": ONE_ON}, 7))
+check("lora: two active are both listed",
+      all(x in _core.lora_note({"workflow": TWO_ON}, 7)
+          for x in ("character_v2.safetensors @ 1.0", "my_style.safetensors @ 0.55")))
+check("lora: no crash on a broken workflow",
+      _core.lora_note({"workflow": "junk"}, 7) is None
+      or isinstance(_core.lora_note({"workflow": "junk"}, 7), str))
+check("lora: nothing said without the graph", _core.lora_note(None, None) is None)
+
+for label, graph in (("both off", BOTH_OFF), ("one on", ONE_ON), ("two on", TWO_ON)):
+    check("guard reads THE CHECKPOINT past the LoRA slots: %s" % label,
+          "int8_convrot" in _core.checkpoint_note(FakeModel(), {"workflow": graph}, 7),
+          _core.checkpoint_note(FakeModel(), {"workflow": graph}, 7))
+
+REF_THROUGH_LORA = {
+    "nodes": [{"id": 1, "type": "UNETLoader",
+               "widgets_values": ["MiniMax-H3-ref2va-curve.gguf"]},
+              {"id": 20, "type": "LoraLoaderModelOnly", "mode": 0,
+               "inputs": [{"name": "model", "link": 1}],
+               "widgets_values": ["x.safetensors", 1.0]},
+              {"id": 7, "type": "SimpleShotH3FirstLast",
+               "inputs": [{"name": "model", "link": 2}]}],
+    "links": [[1, 1, 0, 20, 0, "MODEL"], [2, 20, 0, 7, 0, "MODEL"]],
+}
+check("guard still refuses a ref2va checkpoint through an active LoRA",
+      raises(lambda: _core.checkpoint_note(FakeModel(), {"workflow": REF_THROUGH_LORA}, 7),
+             "wrong checkpoint"))
+check("model chain walks loader-ward, nearest node first",
+      [k for k, _m, _w in _core._model_chain(TWO_ON, 7)]
+      == ["LoraLoaderModelOnly", "LoraLoaderModelOnly", "UNETLoader"])
+check("model chain cannot run away on a cycle",
+      len(_core._model_chain(
+          {"nodes": [{"id": 7, "type": "A", "inputs": [{"name": "model", "link": 1}]},
+                     {"id": 8, "type": "B", "inputs": [{"name": "model", "link": 2}]}],
+           "links": [[1, 8, 0, 7, 0, "MODEL"], [2, 7, 0, 8, 0, "MODEL"]]}, 7)) <= 16)
+
 # ── what happens to the images, said before the render ──────────────────────
 matched = _core.image_notes(FakeImage(736, 1280), None, 736, 1280)
 check("images: a matching first frame is confirmed",

@@ -292,6 +292,82 @@ def _walk_back(workflow, node_id, input_name, depth=0):
     return (None, None)
 
 
+def _model_chain(workflow, node_id, input_name="model", limit=16):
+    """Every node in the model path above us, nearest first.
+
+    Returns [(type, mode, widgets), ...]. Walks the `model` input of each node in
+    turn, so it sees LoRA loaders, patchers and reroutes alike, and stops at the
+    first node with nothing feeding its model input — the loader. Never raises.
+    """
+    chain = []
+    try:
+        nodes = {int(n["id"]): n for n in workflow.get("nodes", [])}
+        links = {}
+        for link in workflow.get("links") or []:
+            if isinstance(link, (list, tuple)) and len(link) >= 5:
+                links[link[0]] = int(link[1])
+        current, want = int(node_id), input_name
+        for _ in range(limit):
+            node = nodes.get(current)
+            if node is None:
+                break
+            link_id = None
+            for index, slot in enumerate(node.get("inputs") or []):
+                if slot.get("name") == want or (want is None and index == 0):
+                    link_id = slot.get("link")
+                    break
+            if link_id is None or link_id not in links:
+                break
+            origin = nodes.get(links[link_id])
+            if origin is None:
+                break
+            chain.append((str(origin.get("type") or ""),
+                          int(origin.get("mode") or 0),
+                          list(origin.get("widgets_values") or [])))
+            names = [s.get("name") for s in (origin.get("inputs") or [])]
+            if "model" in names:
+                current, want = int(origin["id"]), "model"
+            elif names:
+                current, want = int(origin["id"]), names[0] or None
+            else:
+                break
+    except Exception:
+        return chain
+    return chain
+
+
+def lora_note(extra_pnginfo, unique_id):
+    """What the model picked up on its way here, or None if there is nothing to say.
+
+    Worth a line because a switched-off LoRA looks almost identical to a live one
+    on the canvas, and "why doesn't my character look right" is usually that. The
+    node cannot ask the MODEL object — a LoRA is already baked into its weights
+    by the time it arrives — so this reads the graph, like the checkpoint guard.
+    """
+    if not extra_pnginfo or unique_id is None:
+        return None
+    workflow = (extra_pnginfo or {}).get("workflow") or {}
+    chain = _model_chain(workflow, unique_id)
+    slots = [(mode, widgets) for kind, mode, widgets in chain
+             if "lora" in kind.lower()]
+    if not slots:
+        return None
+
+    def describe(widgets):
+        name = widgets[0] if widgets and isinstance(widgets[0], str) else "?"
+        strength = widgets[1] if len(widgets) > 1 else 1.0
+        return "%s @ %s" % (name, strength)
+
+    live = [describe(w) for mode, w in slots if mode == 0]
+    off = len(slots) - len(live)
+    if live:
+        return ("LoRA: " + ", ".join(live)
+                + ("" if not off else " (%d slot%s switched off)"
+                   % (off, "" if off == 1 else "s")))
+    return ("no LoRA in effect — %d slot%s present, all switched off"
+            % (off, "" if off == 1 else "s"))
+
+
 def checkpoint_note(model, extra_pnginfo, unique_id, want="fl2va"):
     """A line about the loaded checkpoint, and a hard stop on the wrong family.
 
@@ -313,10 +389,22 @@ def checkpoint_note(model, extra_pnginfo, unique_id, want="fl2va"):
         name = None
 
     if name is None and extra_pnginfo and unique_id is not None:
+        # Walk the WHOLE model path, not just one hop. Anything with a `model`
+        # input can sit between the loader and us — a LoRA slot, a patcher — and
+        # taking the first node found reported the LORA's filename as the
+        # checkpoint, which then failed the family check on a graph that was
+        # perfectly correct. The loader is the far end of the chain.
         try:
             workflow = (extra_pnginfo or {}).get("workflow") or {}
-            _kind, value = _walk_back(workflow, unique_id, "model")
-            name = value
+            chain = _model_chain(workflow, unique_id)
+            candidates = [w for kind, _mode, w in chain if kind in LOADER_TYPES]
+            if not candidates and chain:
+                candidates = [chain[-1][2]]
+            for widgets in candidates:
+                first = widgets[0] if widgets else None
+                if isinstance(first, str) and first:
+                    name = first
+                    break
         except Exception:
             name = None
 
