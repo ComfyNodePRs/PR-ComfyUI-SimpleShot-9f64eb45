@@ -2,7 +2,7 @@
 name = "comfyui-simpleshot"
 description = "MiniMax-H3 video with sound in one node: prompt, an optional first and last frame, and nothing that can be set wrongly. Core-only, no second pack to install."
 version = "1.0.0"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []
 
@@ -12,4 +12,4 @@ Repository = "https://github.com/manzakin/ComfyUI-SimpleShot"
 [tool.comfy]
 PublisherId = "manzakin"
 DisplayName = "SimpleShot"
-Icon = ""
+Icon = ""   # optional: PNG/SVG/JPG/GIF, max 800x400

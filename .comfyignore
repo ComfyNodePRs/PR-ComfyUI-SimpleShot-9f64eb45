@@ -1,0 +1,3 @@
+# Kept in git because they are the evidence this pack works, but a user
+# installing it does not need them in their custom_nodes folder.
+tests/
