@@ -1,33 +1,28 @@
-# Publishes to the Comfy Registry, which is what ComfyUI Manager reads. A user
-# clicking "Install" in Manager gets whatever this last pushed.
-#
-# It fires when pyproject.toml changes on master, so RELEASING IS ONE EDIT: bump
-# [project].version and push. comfy-cli publishes the version written in that
-# file — not a tag, not the commit — so a forgotten bump republishes nothing and
-# a wrong bump is public immediately.
-#
-# workflow_dispatch is kept so a failed run can be retried without a commit.
-#
-# Needs one repository secret, REGISTRY_ACCESS_TOKEN: the publishing API key
-# from registry.comfy.org, for the publisher named in pyproject's PublisherId.
 name: Publish to Comfy registry
-
 on:
   workflow_dispatch:
   push:
     branches:
+      - main
       - master
     paths:
       - "pyproject.toml"
 
+permissions:
+  issues: write
+
 jobs:
   publish-node:
-    name: Publish custom node to the registry
+    name: Publish Custom Node to registry
     runs-on: ubuntu-latest
+    if: ${{ github.repository_owner == 'manzakin' }}
     steps:
       - name: Check out code
         uses: actions/checkout@v4
-      - name: Publish custom node
-        uses: Comfy-Org/publish-node-action@main
         with:
+          submodules: true
+      - name: Publish Custom Node
+        uses: Comfy-Org/publish-node-action@v1
+        with:
+          ## Add your own personal access token to your Github Repository secrets and reference it here.
           personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
